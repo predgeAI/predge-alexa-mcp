@@ -1,6 +1,6 @@
-import { createPublicKey, verify as edVerify } from "node:crypto";
+import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 
-/** Canonical JSON as used by predge-attest-v1: keys sorted at every level, no whitespace. */
+/** Canonical JSON as Predge signs it: keys sorted at every level, no whitespace. */
 export function canonicalize(v: unknown): string {
   if (v === null || typeof v !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) return "[" + v.map(canonicalize).join(",") + "]";
@@ -11,18 +11,28 @@ export function canonicalize(v: unknown): string {
 // DER prefix of an ed25519 SubjectPublicKeyInfo; the raw 32-byte key follows.
 const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
-export function ed25519Verify(canonical: string, signatureHex: string, publicKeyHex: string): boolean {
+/**
+ * The message a Predge signature covers, by the envelope `version` (https://data.predge.io/canonicalization.md, 4a):
+ * v1 signs `canonical` itself, v2 signs "predge-attest-v2\n" + sha256 hex of `canonical`. null for an unknown version.
+ */
+export function signedMessage(version: unknown, canonical: string): string | null {
+  if (version === undefined || version === "predge-attest-v1") return canonical;
+  if (version === "predge-attest-v2") return `predge-attest-v2\n${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+  return null;
+}
+
+export function ed25519Verify(message: string, signatureHex: string, publicKeyHex: string): boolean {
   try {
     if (!/^[0-9a-f]{64}$/i.test(publicKeyHex) || !/^[0-9a-f]{128}$/i.test(signatureHex)) return false;
     const key = createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.from(publicKeyHex, "hex")]), format: "der", type: "spki" });
-    return edVerify(null, Buffer.from(canonical, "utf8"), key, Buffer.from(signatureHex, "hex"));
+    return edVerify(null, Buffer.from(message, "utf8"), key, Buffer.from(signatureHex, "hex"));
   } catch {
     return false;
   }
 }
 
 export interface KeyEntry { kid: string; public_key: string; status?: string; active?: boolean; revoked_at?: string; reason?: string; role?: string }
-export interface Attestation { canonical: string; signature: string; public_key: string; kid?: string; kind?: string; payload?: unknown }
+export interface Attestation { version?: unknown; canonical: string; signature: string; public_key: string; kid?: string; kind?: string; payload?: unknown }
 
 export type RecordVerdict = "authentic" | "key_revoked" | "invalid_signature" | "unknown_key" | "malformed";
 
@@ -42,7 +52,12 @@ export function verifyAttestation(att: Partial<Attestation>, keys: KeyEntry[]): 
     return { verdict: "malformed", signature_valid: false, payload_matches_canonical: null, kid: null, key_status: null, kind: null,
       detail: "The record has no canonical, signature and public_key fields." };
   }
-  const signature_valid = ed25519Verify(att.canonical, att.signature, att.public_key);
+  const message = signedMessage(att.version, att.canonical);
+  if (message === null) {
+    return { verdict: "malformed", signature_valid: false, payload_matches_canonical: null, kid: att.kid ?? null, key_status: null, kind: att.kind ?? null,
+      detail: `This verifier does not know the signature version ${String(att.version)}, so it cannot check the record.` };
+  }
+  const signature_valid = ed25519Verify(message, att.signature, att.public_key);
   let payload_matches_canonical: boolean | null = null;
   if (att.payload !== undefined) payload_matches_canonical = canonicalize(att.payload) === att.canonical;
   const entry = keys.find((k) => k.public_key.toLowerCase() === att.public_key!.toLowerCase());
